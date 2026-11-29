@@ -51,6 +51,17 @@ Point the harness at `http://127.0.0.1:8787/buffered`. It appends `/v1/messages`
 
 This route sacrifices first-byte latency and partial output so a failed turn can be retried cleanly.
 
+## Request admission
+
+Each proxy server allows at most three active generation requests globally, including loopback clients. It also allows at most two active generation requests from the same non-loopback source IP.
+
+- Only `POST /v1/messages` is limited, including `/messages`, `/buffered/v1/messages`, and `/buffered/messages` after path normalization. `OPTIONS`, invalid credentials, other HTTP methods, and other paths are not limited.
+- The source is `req.socket.remoteAddress`. Forwarded headers are ignored. `::1`, IPv4-mapped loopback such as `::ffff:127.0.0.1`, and `127.0.0.0/8` are exempt from the per-IP limit only. They still count toward the global limit.
+- Admission is atomic after credential validation and route classification, before body reading or other asynchronous work. A rejected request returns `429` with `Retry-After: 1`. Requests are not queued.
+- One slot covers body reading, signing, retries, buffered-route buffering, and complete response streaming. Signing retries stay inside the same slot. The slot is released exactly once on success, error, or client disconnect.
+
+The limiter does not cache responses, coalesce requests, or join duplicate requests. Session affinity is unchanged.
+
 ## Model rewrites
 
 Both routes map every Claude model in a `POST /v1/messages` JSON body:

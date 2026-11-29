@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { createServer, request as httpRequest } from "node:http";
+import {
+  createServer,
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { createZcodeProxyServer, type ZcodeProxyOptions } from "../../src/zcode-server";
 import { UUID_RE } from "../../src/uuid";
 import {
@@ -81,6 +87,140 @@ function chunkedPost(
   return promise;
 }
 
+interface OpenPost {
+  request: ClientRequest;
+  response: Promise<IncomingMessage>;
+}
+
+function openPost(
+  baseUrl: string,
+  credential: string,
+  options: {
+    path?: string;
+    localPort?: number;
+    headers?: Record<string, string>;
+    body?: string | null;
+  } = {},
+): OpenPost {
+  const target = new URL(baseUrl);
+  const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
+  const request = httpRequest(
+    {
+      hostname: target.hostname,
+      port: target.port,
+      path: options.path ?? "/v1/messages",
+      method: "POST",
+      agent: false,
+      ...(options.localPort === undefined ? {} : { localPort: options.localPort }),
+      headers: {
+        "x-api-key": credential,
+        "content-type": "application/json",
+        ...options.headers,
+      },
+    },
+    resolve,
+  );
+  request.on("error", reject);
+  void promise.catch(() => {});
+  if (options.body !== null) request.end(options.body ?? "{}");
+  return { request, response: promise };
+}
+
+function readResponse(
+  response: IncomingMessage,
+): Promise<{ status: number; text: string }> {
+  const { promise, resolve, reject } = Promise.withResolvers<{
+    status: number;
+    text: string;
+  }>();
+  let text = "";
+  response.setEncoding("utf8");
+  response.on("data", (chunk: string) => {
+    text += chunk;
+  });
+  response.on("end", () => resolve({ status: response.statusCode ?? 0, text }));
+  response.on("aborted", () => reject(new Error("response aborted")));
+  response.on("error", reject);
+  return promise;
+}
+
+async function expectBusy(
+  response: Promise<IncomingMessage>,
+  unexpectedUpstream: Promise<void>,
+): Promise<void> {
+  const result = await Promise.race([
+    response.then((value) => ({ kind: "response" as const, value })),
+    unexpectedUpstream.then(() => ({ kind: "upstream" as const })),
+  ]);
+  if (result.kind === "upstream") throw new Error("expected 429, but request reached upstream");
+  expect(result.value.statusCode).toBe(429);
+  expect(result.value.headers["retry-after"]).toBe("1");
+  await readResponse(result.value);
+}
+
+interface DeferredReply {
+  response: Response;
+  started: Promise<void>;
+  begin(): void;
+  send(text: string): void;
+  close(): void;
+  fail(error: Error): void;
+}
+
+function deferredReply(): DeferredReply {
+  const started = Promise.withResolvers<void>();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(value) {
+      controller = value;
+    },
+  });
+  return {
+    response: new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "x-zproxy-test-flush-headers": "1",
+      },
+    }),
+    started: started.promise,
+    begin: started.resolve,
+    send(text: string) {
+      controller.enqueue(enc(text));
+    },
+    close() {
+      controller.close();
+    },
+    fail(error: Error) {
+      controller.error(error);
+    },
+  };
+}
+
+function serveReplies(replies: DeferredReply[]) {
+  return (calls: UpstreamCall[]) => {
+    const reply = replies[calls.length - 1];
+    reply.begin();
+    return reply.response;
+  };
+}
+
+function bufferedMessage(text = "ok"): string {
+  return JSON.stringify({
+    id: "msg_limiter",
+    type: "message",
+    role: "assistant",
+    model: "glm-4.7",
+    content: [{ type: "text", text }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+}
+
+const disabledGate = () =>
+  Response.json({ code: 0, data: { codingPlanSignature: { enable: false } } });
+
 /**
  * Mocks the gate config endpoint (enabled by default) and the handshake, and
  * serves the gateway from a real loopback HTTP server: the proxy calls the
@@ -123,6 +263,7 @@ function mockFetch(
       const reply = gatewayHandler(gatewayCalls);
       res.on("error", () => {});
       res.writeHead(reply.status, Object.fromEntries(reply.headers));
+      if (reply.headers.get("x-zproxy-test-flush-headers") === "1") res.flushHeaders();
       const reader = reply.body?.getReader();
       if (!reader) {
         res.end();
@@ -196,10 +337,29 @@ function mockFetch(
 
 const servers: HttpServer[] = [];
 
-async function startServer(options?: ZcodeProxyOptions): Promise<string> {
+async function startServer(
+  options?: ZcodeProxyOptions,
+  hooks: {
+    sourceAddresses?: ReadonlyMap<number, string>;
+    onRequest?: (request: IncomingMessage, response: ServerResponse) => void;
+  } = {},
+): Promise<string> {
   // The proxy needs the fake gateway's address, so wait for its listener.
   await gatewayBaseReady;
   const server = createZcodeProxyServer(GATEWAY_BASE, options);
+  if (hooks.sourceAddresses) {
+    server.prependListener("connection", (socket) => {
+      const sourceAddress = hooks.sourceAddresses?.get(socket.remotePort);
+      if (sourceAddress) {
+        Object.defineProperty(socket, "remoteAddress", { value: sourceAddress });
+      }
+    });
+  }
+  if (hooks.onRequest) {
+    server.prependListener("request", (request, response) => {
+      hooks.onRequest?.(request, response);
+    });
+  }
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   servers.push(server);
   const addr = server.address();
@@ -1346,4 +1506,421 @@ describe("zcode proxy server", () => {
     });
   });
 
+});
+
+describe("zcode proxy request admission", () => {
+  it("enforces the worked global and per-IP limits through complete response streaming", async () => {
+    const credential = `limit${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 5 }, () => deferredReply());
+    const { gatewayCalls } = mockFetch(
+      null,
+      serveReplies(replies),
+      undefined,
+      disabledGate,
+    );
+    const sourceA = "203.0.113.10";
+    const baseUrl = await startServer(undefined, {
+      sourceAddresses: new Map([
+        [41001, sourceA],
+        [41002, sourceA],
+        [41003, "198.51.100.20"],
+        [41004, sourceA],
+        [41005, "::1"],
+        [41006, sourceA],
+        [41008, sourceA],
+      ]),
+    });
+    const send = (localPort: number, forwardedFor: string, session?: string) =>
+      openPost(baseUrl, credential, {
+        localPort,
+        headers: {
+          "x-forwarded-for": forwardedFor,
+          ...(session ? { "x-claude-code-session-id": session } : {}),
+        },
+      });
+
+    const sessionA = crypto.randomUUID();
+    const sessionB = crypto.randomUUID();
+    const first = send(41001, "198.51.100.1", sessionA);
+    await replies[0].started;
+    replies[0].send("start");
+    const firstResponse = await first.response;
+    expect(firstResponse.statusCode).toBe(200);
+
+    const second = send(41002, "198.51.100.2", sessionB);
+    await replies[1].started;
+    await expectBusy(send(41004, "198.51.100.1").response, replies[2].started);
+
+    const otherIp = send(41003, "198.51.100.3");
+    await replies[2].started;
+    await expectBusy(send(41005, "198.51.100.4").response, replies[3].started);
+    expect(gatewayCalls).toHaveLength(3);
+    expect(gatewayCalls.slice(0, 2).map((call) => call.headers.get("x-session-id"))).toEqual([
+      sessionA,
+      sessionB,
+    ]);
+
+    replies[0].send("one");
+    replies[0].close();
+    expect(await readResponse(firstResponse)).toEqual({ status: 200, text: "startone" });
+
+    const replacement = send(41006, "198.51.100.5");
+    await replies[3].started;
+    await expectBusy(send(41008, "198.51.100.6").response, replies[4].started);
+
+    replies[1].send("two");
+    replies[1].close();
+    replies[2].send("three");
+    replies[2].close();
+    replies[3].send("four");
+    replies[3].close();
+    expect((await readResponse(await second.response)).status).toBe(200);
+    expect((await readResponse(await otherIp.response)).status).toBe(200);
+    expect((await readResponse(await replacement.response)).status).toBe(200);
+    expect(gatewayCalls).toHaveLength(4);
+  });
+
+  it("limits both normalized messages paths and the buffered route", async () => {
+    const credential = `limitpath${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 7 }, () => deferredReply());
+    const { gatewayCalls } = mockFetch(
+      null,
+      serveReplies(replies),
+      undefined,
+      disabledGate,
+    );
+    const baseUrl = await startServer();
+    const active: OpenPost[] = [];
+    for (const path of ["/v1/messages", "/messages", "/buffered/messages"]) {
+      const pending = openPost(baseUrl, credential, {
+        path,
+        body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
+      });
+      active.push(pending);
+      await replies[active.length - 1].started;
+    }
+
+    for (const [index, path] of [
+      "/v1/messages",
+      "/messages",
+      "/buffered/v1/messages",
+      "/buffered/messages",
+    ].entries()) {
+      await expectBusy(openPost(baseUrl, credential, { path }).response, replies[3 + index].started);
+    }
+    expect(gatewayCalls).toHaveLength(3);
+
+    for (const reply of replies) {
+      reply.send(bufferedMessage());
+      reply.close();
+    }
+    for (const pending of active) {
+      expect((await readResponse(await pending.response)).status).toBe(200);
+    }
+  });
+
+  it("does not limit OPTIONS, invalid credentials, other methods, or other paths", async () => {
+    const credential = `limitexclude${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 3 }, () => deferredReply());
+    const { gatewayCalls } = mockFetch(
+      null,
+      (calls) => {
+        if (calls.length <= 3) {
+          replies[calls.length - 1].begin();
+          return replies[calls.length - 1].response;
+        }
+        return Response.json({ ok: true });
+      },
+      undefined,
+      disabledGate,
+    );
+    const baseUrl = await startServer();
+    const active: OpenPost[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const pending = openPost(baseUrl, credential);
+      active.push(pending);
+      await replies[i].started;
+    }
+
+    const options = await fetch(`${baseUrl}/v1/messages`, { method: "OPTIONS" });
+    expect(options.status).toBe(204);
+    const invalid = await openPost(baseUrl, "invalid").response;
+    expect(invalid.statusCode).toBe(401);
+    await readResponse(invalid);
+
+    for (const [method, path] of [
+      ["GET", "/v1/messages"],
+      ["POST", "/v1/messages/count_tokens"],
+      ["PUT", "/v1/messages"],
+      ["POST", "/buffered/health"],
+    ] as const) {
+      const response = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { "x-api-key": credential },
+        ...(method === "GET" ? {} : { body: "{}" }),
+      });
+      expect(response.status).toBe(200);
+      await response.json();
+    }
+    expect(gatewayCalls).toHaveLength(7);
+
+    for (const reply of replies) {
+      reply.send("done");
+      reply.close();
+    }
+    await Promise.all(active.map(async (pending) => readResponse(await pending.response)));
+  });
+
+  it("acquires a slot before reading the request body", async () => {
+    const credential = `limitbody${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 4 }, () => deferredReply());
+    const { gatewayCalls } = mockFetch(
+      null,
+      serveReplies(replies),
+      undefined,
+      disabledGate,
+    );
+    const headersReceived = Promise.withResolvers<void>();
+    const baseUrl = await startServer(undefined, {
+      onRequest: () => headersReceived.resolve(),
+    });
+
+    const slow = openPost(baseUrl, credential, { body: null });
+    slow.request.write('{"model":');
+    await headersReceived.promise;
+    const second = openPost(baseUrl, credential);
+    await replies[0].started;
+    const third = openPost(baseUrl, credential);
+    await replies[1].started;
+    await expectBusy(openPost(baseUrl, credential).response, replies[2].started);
+
+    slow.request.end('"glm-4.7"}');
+    await replies[2].started;
+    replies[2].send("slow done");
+    replies[2].close();
+    expect((await readResponse(await slow.response)).status).toBe(200);
+
+    const replacement = openPost(baseUrl, credential);
+    await replies[3].started;
+    replies[3].send("next done");
+    replies[3].close();
+    expect((await readResponse(await replacement.response)).status).toBe(200);
+    replies[0].send("second done");
+    replies[0].close();
+    replies[1].send("third done");
+    replies[1].close();
+    await readResponse(await second.response);
+    await readResponse(await third.response);
+    expect(gatewayCalls).toHaveLength(4);
+  });
+
+  it("holds a buffered slot until the whole upstream reply is buffered", async () => {
+    const credential = `limitbuffer${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 4 }, () => deferredReply());
+    mockFetch(
+      null,
+      serveReplies(replies),
+      undefined,
+      disabledGate,
+    );
+    const baseUrl = await startServer({ pingHoldMs: 0, pingIntervalMs: 1_000 });
+    const buffered = openPost(baseUrl, credential, {
+      path: "/buffered/v1/messages",
+      body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
+    });
+    await replies[0].started;
+    const bufferedResponse = await buffered.response;
+    expect(bufferedResponse.statusCode).toBe(200);
+
+    const second = openPost(baseUrl, credential);
+    await replies[1].started;
+    const third = openPost(baseUrl, credential);
+    await replies[2].started;
+    await expectBusy(openPost(baseUrl, credential).response, replies[3].started);
+
+    replies[0].send(bufferedMessage("buffered done"));
+    replies[0].close();
+    expect((await readResponse(bufferedResponse)).text).toContain("event: message_stop");
+
+    const replacement = openPost(baseUrl, credential);
+    await replies[3].started;
+    replies[3].send("next done");
+    replies[3].close();
+    expect((await readResponse(await replacement.response)).status).toBe(200);
+    replies[1].send("second done");
+    replies[1].close();
+    replies[2].send("third done");
+    replies[2].close();
+    await readResponse(await second.response);
+    await readResponse(await third.response);
+  });
+
+  it("releases a slot after an upstream stream error", async () => {
+    const credential = `limiterror${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 4 }, () => deferredReply());
+    mockFetch(
+      null,
+      serveReplies(replies),
+      undefined,
+      disabledGate,
+    );
+    const baseUrl = await startServer();
+    const first = openPost(baseUrl, credential);
+    await replies[0].started;
+    replies[0].send("partial");
+    const firstResponse = await first.response;
+    const firstBody = readResponse(firstResponse);
+    const second = openPost(baseUrl, credential);
+    await replies[1].started;
+    const third = openPost(baseUrl, credential);
+    await replies[2].started;
+    await expectBusy(openPost(baseUrl, credential).response, replies[3].started);
+
+    replies[0].fail(new Error("gateway stream broke"));
+    await expect(firstBody).rejects.toThrow();
+    const replacement = openPost(baseUrl, credential);
+    await replies[3].started;
+    replies[3].send("recovered");
+    replies[3].close();
+    expect(await readResponse(await replacement.response)).toEqual({
+      status: 200,
+      text: "recovered",
+    });
+    replies[1].send("second done");
+    replies[1].close();
+    replies[2].send("third done");
+    replies[2].close();
+    await readResponse(await second.response);
+    await readResponse(await third.response);
+  });
+
+  it("releases a slot after a client disconnects", async () => {
+    const credential = `limitdisconnect${randomHex(6)}.sEcret`;
+    const replies = Array.from({ length: 4 }, () => deferredReply());
+    mockFetch(
+      null,
+      serveReplies(replies),
+      undefined,
+      disabledGate,
+    );
+    const disconnected = Promise.withResolvers<void>();
+    let watchFirstResponse = true;
+    const baseUrl = await startServer(undefined, {
+      onRequest: (_request, response) => {
+        if (!watchFirstResponse) return;
+        watchFirstResponse = false;
+        response.once("close", () => disconnected.resolve());
+      },
+    });
+    const first = openPost(baseUrl, credential);
+    await replies[0].started;
+    replies[0].send("partial");
+    const firstResponse = await first.response;
+    firstResponse.on("error", () => {});
+    const second = openPost(baseUrl, credential);
+    void readResponse(firstResponse).catch(() => {});
+    await replies[1].started;
+    const third = openPost(baseUrl, credential);
+    await replies[2].started;
+    await expectBusy(openPost(baseUrl, credential).response, replies[3].started);
+
+    first.request.destroy();
+    await disconnected.promise;
+    const replacement = openPost(baseUrl, credential);
+    await replies[3].started;
+    replies[3].send("recovered");
+    replies[3].close();
+    expect(await readResponse(await replacement.response)).toEqual({
+      status: 200,
+      text: "recovered",
+    });
+    replies[1].send("second done");
+    replies[1].close();
+    replies[2].send("third done");
+    replies[2].close();
+    await readResponse(await second.response);
+    await readResponse(await third.response);
+  });
+
+  it("keeps a signing retry inside one acquired slot", async () => {
+    const credential = `limitretry${randomHex(6)}.sEcret`;
+    const retryReply = deferredReply();
+    const otherReplies = Array.from({ length: 3 }, () => deferredReply());
+    mockFetch(
+      null,
+      (calls) => {
+        if (calls.length === 1) {
+          return Response.json({ error: { message: "INVALID_API_KEY" } }, { status: 401 });
+        }
+        if (calls.length === 2) {
+          retryReply.begin();
+          return retryReply.response;
+        }
+        const reply = otherReplies[calls.length - 3];
+        reply.begin();
+        return reply.response;
+      },
+      undefined,
+      disabledGate,
+    );
+    const baseUrl = await startServer();
+    const retrying = openPost(baseUrl, credential);
+    await retryReply.started;
+    const second = openPost(baseUrl, credential);
+    await otherReplies[0].started;
+    const third = openPost(baseUrl, credential);
+    await otherReplies[1].started;
+    await expectBusy(openPost(baseUrl, credential).response, otherReplies[2].started);
+
+    retryReply.send("retry done");
+    retryReply.close();
+    expect((await readResponse(await retrying.response)).status).toBe(200);
+    const replacement = openPost(baseUrl, credential);
+    await otherReplies[2].started;
+    otherReplies[2].send("next done");
+    otherReplies[2].close();
+    expect((await readResponse(await replacement.response)).status).toBe(200);
+    otherReplies[0].send("second done");
+    otherReplies[0].close();
+    otherReplies[1].send("third done");
+    otherReplies[1].close();
+    await readResponse(await second.response);
+    await readResponse(await third.response);
+  });
+
+  it.each([
+    { sourceAddress: "::1", basePort: 42001 },
+    { sourceAddress: "::ffff:127.0.0.1", basePort: 42101 },
+    { sourceAddress: "127.0.0.2", basePort: 42201 },
+  ])(
+    "exempts loopback source $sourceAddress from the per-IP limit only",
+    async ({ sourceAddress, basePort }) => {
+      const credential = `limitloop${randomHex(6)}.sEcret`;
+      const replies = Array.from({ length: 4 }, () => deferredReply());
+      const { gatewayCalls } = mockFetch(
+        null,
+        serveReplies(replies),
+        undefined,
+        disabledGate,
+      );
+      const ports = [basePort, basePort + 1, basePort + 2, basePort + 3];
+      const baseUrl = await startServer(undefined, {
+        sourceAddresses: new Map(ports.map((port): [number, string] => [port, sourceAddress])),
+      });
+      const active: OpenPost[] = [];
+      for (const localPort of ports.slice(0, 3)) {
+        const pending = openPost(baseUrl, credential, { localPort });
+        active.push(pending);
+        await replies[active.length - 1].started;
+      }
+      await expectBusy(openPost(baseUrl, credential, { localPort: ports[3] }).response, replies[3].started);
+      expect(gatewayCalls).toHaveLength(3);
+
+      for (const reply of replies) {
+        reply.send("done");
+        reply.close();
+      }
+      await Promise.all(active.map(async (pending) => readResponse(await pending.response)));
+    },
+  );
 });

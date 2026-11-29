@@ -81,6 +81,8 @@ const PASSTHROUGH_HEADERS = ["content-type", "accept", "anthropic-version"] as c
  */
 const REPLAY_BODY_CAP_BYTES = 8 * 1024 * 1024;
 
+const MAX_ACTIVE_GENERATIONS = 3;
+const MAX_ACTIVE_PER_IP = 2;
 
 function sendError(res: http.ServerResponse, status: number, message: string): void {
   if (!res.headersSent) {
@@ -99,6 +101,12 @@ function readCredential(req: http.IncomingMessage): string | null {
     if (token) return token;
   }
   return null;
+}
+
+function isLoopbackAddress(address: string): boolean {
+  if (address === "::1" || address.startsWith("127.")) return true;
+  const mapped = /^::ffff:(.+)$/i.exec(address)?.[1];
+  return mapped !== undefined && isLoopbackAddress(mapped);
 }
 
 /**
@@ -450,11 +458,17 @@ async function respondBuffered(
   );
 }
 
+interface GenerationSlots {
+  total: number;
+  nonLoopbackByIp: Map<string, number>;
+}
+
 function handleRequest(
   gatewayBase: string,
   req: http.IncomingMessage,
   res: http.ServerResponse,
   timing: SseTiming,
+  slots: GenerationSlots,
 ): void {
   if (req.method === "OPTIONS") {
     res.writeHead(204, CORS_HEADERS);
@@ -470,6 +484,7 @@ function handleRequest(
   }
 
   let ssePing: SsePing | null = null;
+  let releaseSlot: (() => void) | undefined;
   void (async () => {
     try {
       const url = new URL(req.url ?? "/", `http://127.0.0.1`);
@@ -486,6 +501,35 @@ function handleRequest(
       const bufferedRoute =
         route.buffered && req.method === "POST" && upstreamPath === "/v1/messages";
       const label = `${req.method ?? "GET"} ${url.pathname}`;
+
+      if (req.method === "POST" && upstreamPath === "/v1/messages") {
+        const sourceIp = req.socket.remoteAddress ?? "unknown";
+        const perIp = !isLoopbackAddress(sourceIp);
+        const activeForIp = perIp ? (slots.nonLoopbackByIp.get(sourceIp) ?? 0) : 0;
+        if (slots.total >= MAX_ACTIVE_GENERATIONS || activeForIp >= MAX_ACTIVE_PER_IP) {
+          res.writeHead(429, {
+            "Content-Type": "application/json",
+            "Retry-After": "1",
+            ...CORS_HEADERS,
+          });
+          res.end(JSON.stringify({ error: "too many active generation requests" }));
+          return;
+        }
+        slots.total += 1;
+        if (perIp) slots.nonLoopbackByIp.set(sourceIp, activeForIp + 1);
+        let released = false;
+        releaseSlot = () => {
+          if (released) return;
+          released = true;
+          slots.total -= 1;
+          if (!perIp) return;
+          const remaining = (slots.nonLoopbackByIp.get(sourceIp) ?? 1) - 1;
+          if (remaining === 0) slots.nonLoopbackByIp.delete(sourceIp);
+          else slots.nonLoopbackByIp.set(sourceIp, remaining);
+        };
+        // Disconnect can settle the response before the body or pipeline promise unwinds.
+        res.once("close", releaseSlot);
+      }
 
       const headers = new Headers();
       for (const name of PASSTHROUGH_HEADERS) {
@@ -681,6 +725,8 @@ function handleRequest(
           callback(null, chunk);
         },
       });
+      const { promise: responseStreamed, resolve: responseStreamedResolve } =
+        Promise.withResolvers<void>();
       pipeline(source, counter, res, (err) => {
         const ms = Date.now() - startedAt;
         if (!err) {
@@ -690,7 +736,9 @@ function handleRequest(
         } else {
           zcodeState(`${label}: client closed the response after ${ms} ms (${forwarded} bytes)`);
         }
+        responseStreamedResolve();
       });
+      await responseStreamed;
     } catch (err) {
       ssePing?.stop();
       zcodeState(`${req.method ?? "GET"} ${req.url ?? "/"}: proxy error: ${describeError(err)}`);
@@ -700,6 +748,8 @@ function handleRequest(
       } else {
         sendError(res, 500, String(err));
       }
+    } finally {
+      releaseSlot?.();
     }
   })();
 }
@@ -712,5 +762,6 @@ export function createZcodeProxyServer(
     holdMs: options.pingHoldMs ?? PING_HOLD_MS,
     intervalMs: options.pingIntervalMs ?? PING_INTERVAL_MS,
   };
-  return http.createServer((req, res) => handleRequest(gatewayBase, req, res, timing));
+  const slots: GenerationSlots = { total: 0, nonLoopbackByIp: new Map() };
+  return http.createServer((req, res) => handleRequest(gatewayBase, req, res, timing, slots));
 }
