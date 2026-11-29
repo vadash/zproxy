@@ -1,0 +1,22 @@
+{
+  "name": "zproxy",
+  "version": "0.0.1",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "type-check": "tsc --noEmit",
+    "type-check:scripts": "tsc --noEmit -p tsconfig.scripts.json",
+    "zcode": "tsx scripts/zcode.ts",
+    "zcode:debug": "tsx scripts/zcode-debug.ts",
+    "zcode:capture": "tsx scripts/zcode-capture.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.8"
+  }
+}
