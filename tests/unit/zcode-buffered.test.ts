@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   PING_FRAME,
+  imageDropMessage,
   parseBufferedMessage,
   rewriteBufferedBody,
   splitBufferedSlug,
@@ -82,10 +83,94 @@ describe("rewriteBufferedBody", () => {
     expect(plain?.model).toBeNull();
   });
 
+  it("counts inbound image blocks in both provider shapes", () => {
+    const anthropic = rewriteBufferedBody(
+      encode(
+        JSON.stringify({
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "what is this" },
+                {
+                  type: "image",
+                  source: { type: "base64", media_type: "image/png", data: "aaaa" },
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(anthropic?.images).toBe(1);
+
+    const openai = rewriteBufferedBody(
+      encode(
+        JSON.stringify({
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "and this" },
+                { type: "image_url", image_url: { url: "https://example.test/a.png" } },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(openai?.images).toBe(1);
+  });
+
+  it("counts every image block and reports zero for an imageless turn", () => {
+    const mixed = rewriteBufferedBody(
+      encode(
+        JSON.stringify({
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "image", source: { type: "base64", data: "a" } },
+                { type: "image", source: { type: "base64", data: "b" } },
+              ],
+            },
+            {
+              role: "user",
+              content: [{ type: "image_url", image_url: { url: "https://example.test/c.png" } }],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(mixed?.images).toBe(3);
+
+    const plain = rewriteBufferedBody(
+      encode('{"model":"glm-4.7","messages":[{"role":"user","content":"hi"}]}'),
+    );
+    expect(plain?.images).toBe(0);
+  });
+
   it("refuses a body it cannot rewrite", () => {
     expect(rewriteBufferedBody(encode("not json"))).toBeNull();
     expect(rewriteBufferedBody(encode("[]"))).toBeNull();
     expect(rewriteBufferedBody(encode('"text"'))).toBeNull();
+  });
+});
+
+describe("imageDropMessage", () => {
+  it("fails a reply billed below the per-image token floor", () => {
+    expect(imageDropMessage(3, { input_tokens: 45 })).toBe(
+      "gateway reply billed 45 input tokens for 3 images, so it cannot have seen them",
+    );
+  });
+
+  it("replays a reply billed at or above the floor", () => {
+    expect(imageDropMessage(3, { input_tokens: 7341 })).toBeNull();
+    expect(imageDropMessage(1, { input_tokens: 1000 })).toBeNull();
+  });
+
+  it("never trips an imageless turn", () => {
+    expect(imageDropMessage(0, { input_tokens: 45 })).toBeNull();
   });
 });
 

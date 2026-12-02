@@ -25,6 +25,7 @@ import http from "node:http";
 import { Readable, Transform, pipeline } from "node:stream";
 import {
   PING_FRAME,
+  imageDropMessage,
   parseBufferedMessage,
   parseErrorEnvelope,
   rewriteBufferedBody,
@@ -371,13 +372,16 @@ function createSsePing(res: http.ServerResponse, timing: SseTiming): SsePing {
  * a plain HTTP failure while the headers are still ours to send, which is the
  * point of the route: the harness sees a clean, retryable error instead of a
  * truncated turn. Once the ping has committed the headers, the same failure
- * travels as an in-stream `error` event instead.
+ * travels as an in-stream `error` event instead. A reply that bills too few
+ * input tokens for the request's images is a failure too: replaying it would
+ * hand the harness an answer that never saw them.
  */
 async function respondBuffered(
   res: http.ServerResponse,
   label: string,
   upstream: Response,
   wantsSse: boolean,
+  imageCount: number,
   startedAt: number,
   ping: SsePing | null,
 ): Promise<void> {
@@ -442,6 +446,11 @@ async function respondBuffered(
   const message = parseBufferedMessage(reply.bytes);
   if (message === null) {
     fail("gateway reply is not a message envelope");
+    return;
+  }
+  const dropMessage = imageDropMessage(imageCount, message.usage);
+  if (dropMessage !== null) {
+    fail(dropMessage);
     return;
   }
   const committed = ping?.committed() ?? false;
@@ -553,6 +562,7 @@ function handleRequest(
 
       let sendForward = forward;
       let wantsSse = false;
+      let imageCount = 0;
       let modelRewrite: { from: string; to: string } | null = null;
       if (bufferedRoute) {
         if (forward.body === null) {
@@ -576,6 +586,7 @@ function handleRequest(
         }
         sendForward = { body: rewrite.body, replayable: true };
         wantsSse = rewrite.sse;
+        imageCount = rewrite.images;
         modelRewrite = rewrite.model;
       } else if (
         req.method === "POST" &&
@@ -692,7 +703,7 @@ function handleRequest(
       );
 
       if (bufferedRoute) {
-        await respondBuffered(res, label, upstream, wantsSse, startedAt, ssePing);
+        await respondBuffered(res, label, upstream, wantsSse, imageCount, startedAt, ssePing);
         return;
       }
 

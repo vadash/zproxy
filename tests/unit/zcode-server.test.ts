@@ -1135,6 +1135,118 @@ describe("zcode proxy server", () => {
     expect(events.some((frame) => frame.event === "ping")).toBe(false);
   });
 
+  it("buffered route fails a turn whose reply billed no image tokens", async () => {
+    const apiKeyId = `bufdrop${randomHex(4)}`;
+    const credential = `${apiKeyId}.sEcret`;
+    const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify",
+    ]);
+    const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
+    // Three image blocks warrant at least 3000 input tokens; 45 means the
+    // gateway answered the text alone and never saw them.
+    const reply = {
+      id: "msg_dropped",
+      type: "message",
+      role: "assistant",
+      model: "glm-4.7",
+      content: [{ type: "text", text: "an answer that never saw the images" }],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      usage: { input_tokens: 45, output_tokens: 6 },
+    };
+    mockFetch(privateCipher, () => Response.json(reply));
+
+    const baseUrl = await startServer();
+    const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": credential, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "glm-4.7",
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", data: "a" } },
+              { type: "image", source: { type: "base64", data: "b" } },
+              { type: "image", source: { type: "base64", data: "c" } },
+            ],
+          },
+        ],
+      }),
+    });
+
+    expect(clientRes.status).toBe(502);
+    const body = await clientRes.text();
+    expect(body).toContain("45 input tokens");
+    expect(body).toContain("3 images");
+    // Never a synthesized turn: the harness would treat it as a real answer.
+    expect(body).not.toContain("event: message_start");
+  });
+
+  it("buffered route reports an imageless reply in-stream once committed", async () => {
+    const apiKeyId = `bufdropss${randomHex(4)}`;
+    const credential = `${apiKeyId}.sEcret`;
+    const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify",
+    ]);
+    const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
+    const reply = {
+      id: "msg_dropped_late",
+      type: "message",
+      role: "assistant",
+      model: "glm-4.7",
+      content: [{ type: "text", text: "an answer that never saw the images" }],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      usage: { input_tokens: 45, output_tokens: 6 },
+    };
+    const { promise: release, resolve: releaseBody } = Promise.withResolvers<void>();
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await release;
+        controller.enqueue(enc(JSON.stringify(reply)));
+        controller.close();
+      },
+    });
+    mockFetch(privateCipher, () =>
+      new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
+    );
+
+    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20 });
+    const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": credential, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "glm-4.7",
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", data: "a" } },
+              { type: "image", source: { type: "base64", data: "b" } },
+              { type: "image", source: { type: "base64", data: "c" } },
+            ],
+          },
+        ],
+      }),
+    });
+    // The ping already committed the SSE headers while the gateway generated.
+    expect(clientRes.status).toBe(200);
+    expect(clientRes.headers.get("content-type")).toBe("text/event-stream");
+    releaseBody();
+
+    const sse = await clientRes.text();
+    expect(sse).toContain("event: ping");
+    expect(sse).toContain("event: error");
+    expect(sse).toContain("45 input tokens");
+    expect(sse).toContain("3 images");
+    expect(sse).not.toContain("event: message_start");
+  });
+
   it("buffered route keeps an upstream error a plain HTTP status", async () => {
     const apiKeyId = `buf429${randomHex(4)}`;
     const credential = `${apiKeyId}.sEcret`;

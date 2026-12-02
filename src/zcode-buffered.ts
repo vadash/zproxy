@@ -60,6 +60,20 @@ export interface BufferedRewrite {
   sse: boolean;
   /** Claude-to-GLM model rewrite applied to the body, or null when none was. */
   model: { from: string; to: string } | null;
+  /** Image blocks in the request, so the reply can be checked for having seen them. */
+  images: number;
+}
+
+function countImageBlocks(value: unknown): number {
+  if (Array.isArray(value)) {
+    let total = 0;
+    for (const entry of value) total += countImageBlocks(entry);
+    return total;
+  }
+  if (!isRecord(value)) return 0;
+  let total = value.type === "image" || value.type === "image_url" ? 1 : 0;
+  for (const key in value) total += countImageBlocks(value[key]);
+  return total;
 }
 
 /**
@@ -85,6 +99,7 @@ export function rewriteBufferedBody(body: Uint8Array): BufferedRewrite | null {
     body: encode(JSON.stringify(parsed)),
     sse,
     model: to === null ? null : { from: from as string, to },
+    images: countImageBlocks(parsed),
   };
 }
 
@@ -127,6 +142,25 @@ export function parseBufferedMessage(body: Uint8Array): BufferedMessage | null {
     stopSequence: typeof parsed.stop_sequence === "string" ? parsed.stop_sequence : null,
     usage: isRecord(parsed.usage) ? parsed.usage : {},
   };
+}
+
+/**
+ * Why a reply to an image-carrying turn cannot be replayed, or null when it
+ * may. The gateway sometimes drops the image blocks and answers from the text
+ * alone; that reply bills far fewer input tokens than the images alone cost.
+ * Only the token floor can show the loss, so treat any reply below it as a
+ * failed turn instead of replaying an answer that never saw the images.
+ */
+export function imageDropMessage(
+  imageCount: number,
+  usage: Record<string, unknown>,
+): string | null {
+  if (imageCount <= 0) return null;
+  const billed = typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
+  if (billed >= 1000 * imageCount) return null;
+  return `gateway reply billed ${billed} input tokens for ${imageCount} image${
+    imageCount === 1 ? "" : "s"
+  }, so it cannot have seen them`;
 }
 
 function frame(event: string, data: unknown): string {
