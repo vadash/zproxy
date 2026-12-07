@@ -23,6 +23,7 @@
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import http from "node:http";
 import { Readable, Transform, pipeline } from "node:stream";
+import { createAdmissionLimiter, type AdmissionLimiter } from "./admission";
 import {
   PING_FRAME,
   imageDropMessage,
@@ -36,6 +37,7 @@ import {
 import { ZCODE_APP_VERSION } from "./zcode-headers";
 import { keyLabel, zcodeDebug, zcodeState } from "./zcode-log";
 import { rewriteRequestBodyModel } from "./zcode-model";
+import { createProviderServer, type Provider } from "./provider";
 import {
   applyZcodeSigning,
   clearZcodeVerify401s,
@@ -82,9 +84,6 @@ const PASSTHROUGH_HEADERS = ["content-type", "accept", "anthropic-version"] as c
  */
 const REPLAY_BODY_CAP_BYTES = 8 * 1024 * 1024;
 
-const MAX_ACTIVE_GENERATIONS = 3;
-const MAX_ACTIVE_PER_IP = 2;
-
 function sendError(res: http.ServerResponse, status: number, message: string): void {
   if (!res.headersSent) {
     res.writeHead(status, { "Content-Type": "application/json", ...CORS_HEADERS });
@@ -102,12 +101,6 @@ function readCredential(req: http.IncomingMessage): string | null {
     if (token) return token;
   }
   return null;
-}
-
-function isLoopbackAddress(address: string): boolean {
-  if (address === "::1" || address.startsWith("127.")) return true;
-  const mapped = /^::ffff:(.+)$/i.exec(address)?.[1];
-  return mapped !== undefined && isLoopbackAddress(mapped);
 }
 
 /**
@@ -467,17 +460,12 @@ async function respondBuffered(
   );
 }
 
-interface GenerationSlots {
-  total: number;
-  nonLoopbackByIp: Map<string, number>;
-}
-
 function handleRequest(
   gatewayBase: string,
   req: http.IncomingMessage,
   res: http.ServerResponse,
   timing: SseTiming,
-  slots: GenerationSlots,
+  admission: AdmissionLimiter,
 ): void {
   if (req.method === "OPTIONS") {
     res.writeHead(204, CORS_HEADERS);
@@ -512,10 +500,8 @@ function handleRequest(
       const label = `${req.method ?? "GET"} ${url.pathname}`;
 
       if (req.method === "POST" && upstreamPath === "/v1/messages") {
-        const sourceIp = req.socket.remoteAddress ?? "unknown";
-        const perIp = !isLoopbackAddress(sourceIp);
-        const activeForIp = perIp ? (slots.nonLoopbackByIp.get(sourceIp) ?? 0) : 0;
-        if (slots.total >= MAX_ACTIVE_GENERATIONS || activeForIp >= MAX_ACTIVE_PER_IP) {
+        const grant = admission.acquire(req);
+        if (!grant.allowed) {
           res.writeHead(429, {
             "Content-Type": "application/json",
             "Retry-After": "1",
@@ -524,18 +510,7 @@ function handleRequest(
           res.end(JSON.stringify({ error: "too many active generation requests" }));
           return;
         }
-        slots.total += 1;
-        if (perIp) slots.nonLoopbackByIp.set(sourceIp, activeForIp + 1);
-        let released = false;
-        releaseSlot = () => {
-          if (released) return;
-          released = true;
-          slots.total -= 1;
-          if (!perIp) return;
-          const remaining = (slots.nonLoopbackByIp.get(sourceIp) ?? 1) - 1;
-          if (remaining === 0) slots.nonLoopbackByIp.delete(sourceIp);
-          else slots.nonLoopbackByIp.set(sourceIp, remaining);
-        };
+        releaseSlot = grant.release;
         // Disconnect can settle the response before the body or pipeline promise unwinds.
         res.once("close", releaseSlot);
       }
@@ -765,14 +740,30 @@ function handleRequest(
   })();
 }
 
-export function createZcodeProxyServer(
+export function createZcodeProvider(
   gatewayBase: string,
   options: ZcodeProxyOptions = {},
-): http.Server {
+): Provider {
   const timing: SseTiming = {
     holdMs: options.pingHoldMs ?? PING_HOLD_MS,
     intervalMs: options.pingIntervalMs ?? PING_INTERVAL_MS,
   };
-  const slots: GenerationSlots = { total: 0, nonLoopbackByIp: new Map() };
-  return http.createServer((req, res) => handleRequest(gatewayBase, req, res, timing, slots));
+  const admission = createAdmissionLimiter({
+    global: 3,
+    perIp: 2,
+    exemptLoopbackPerIp: true,
+  });
+  return {
+    id: "zcode",
+    handle(req, res): void {
+      handleRequest(gatewayBase, req, res, timing, admission);
+    },
+  };
+}
+
+export function createZcodeProxyServer(
+  gatewayBase: string,
+  options: ZcodeProxyOptions = {},
+): http.Server {
+  return createProviderServer(createZcodeProvider(gatewayBase, options));
 }

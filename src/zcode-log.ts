@@ -10,31 +10,18 @@
  * Timestamps reuse the balance poller's "[HH:MM:SS]" shape.
  */
 
-type ZcodeLogLevel = "off" | "state" | "debug";
+import { createLogger } from "./log";
 
-function logLevel(): ZcodeLogLevel {
-  const raw = (process.env.ZCODE_LOG ?? "").trim().toLowerCase();
-  if (raw === "off" || raw === "0" || raw === "silent") return "off";
-  if (raw === "debug" || raw === "1" || raw === "all") return "debug";
-  return "state";
-}
-
-function emit(message: string): void {
-  const now = new Date();
-  const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
-    .map((part) => String(part).padStart(2, "0"))
-    .join(":");
-  console.error(`[zcode] [${time}] ${message}`);
-}
+const logger = createLogger("zcode", "ZCODE_LOG");
 
 /** A signing state transition or failure; the default level. */
 export function zcodeState(message: string): void {
-  if (logLevel() !== "off") emit(message);
+  logger.state(message);
 }
 
 /** Per-request detail; only with ZCODE_LOG=debug. */
 export function zcodeDebug(message: string): void {
-  if (logLevel() === "debug") emit(message);
+  logger.debug(message);
 }
 
 /** Last state line per credential: unchanged states are not repeated. */
@@ -46,10 +33,10 @@ const lastKeyStates = new Map<string, string>();
  * degradation and its recovery are both visible.
  */
 export function zcodeKeyState(apiKeyId: string, state: string): void {
-  if (logLevel() === "off") return;
+  if (logger.level() === "off") return;
   if (lastKeyStates.get(apiKeyId) === state) return;
   lastKeyStates.set(apiKeyId, state);
-  emit(`key ${keyLabel(apiKeyId)}: ${state}`);
+  logger.state(`key ${keyLabel(apiKeyId)}: ${state}`);
 }
 
 /** Short credential label for logs: enough to tell keys apart, not to use one. */

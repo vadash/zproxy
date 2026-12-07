@@ -1,5 +1,6 @@
 import { spawn, execFileSync } from "node:child_process";
-import { createZcodeProxyServer } from "../src/zcode-server";
+import { createZcodeProvider } from "../src/zcode-server";
+import { createProviderServer } from "../src/provider";
 import { ZCODE_SET_HEADERS } from "../src/zcode-headers";
 import { zcodeSigningMode } from "../src/zcode-signing";
 import { startZcodeBalancePolling } from "../src/zcode-balance";
@@ -68,7 +69,7 @@ function startup(): void {
     console.log(`port ${port}: clean`);
   }
 
-  createZcodeProxyServer(gatewayBase).listen(port, host, () => {
+  createProviderServer(createZcodeProvider(gatewayBase)).listen(port, host, () => {
     console.log(`zcode signing proxy: http://${formatHost(host)}:${port}  ->  ${gatewayBase}`);
     console.log("No authentication: any client that can reach this address can use it.");
     const mode = zcodeSigningMode();
