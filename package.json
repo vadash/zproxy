@@ -10,6 +10,7 @@
     "type-check": "tsc --noEmit",
     "type-check:scripts": "tsc --noEmit -p tsconfig.scripts.json",
     "zcode": "tsx scripts/zcode.ts",
+    "opencode": "tsx scripts/opencode.ts",
     "zcode:debug": "tsx scripts/zcode-debug.ts",
     "zcode:capture": "tsx scripts/zcode-capture.ts"
   },
