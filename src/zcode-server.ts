@@ -3,9 +3,9 @@
  *
  * Runs on Node (not Cloudflare Workers): the signing handshake to api.z.ai
  * is WAF-blocked from datacenter egress, so it must run from local egress.
- * The credential is taken per-request from x-api-key (or Authorization:
- * Bearer) — a coding-plan key ("<id>.<secret>") or a project-access token —
- * and nothing is stored locally.
+ * Clients authenticate with ZPROXY_KEY (x-api-key first, then Authorization:
+ * Bearer). The upstream credential is server-held, parsed once at startup,
+ * and never accepted from a client.
  *
  * The bare route never parses a body and streams the reply end-to-end. The
  * `/buffered` route is the deliberate exception: it rewrites `stream` to
@@ -21,6 +21,7 @@
  */
 
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
+import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { Readable, Transform, pipeline } from "node:stream";
 import { createAdmissionLimiter, type AdmissionLimiter } from "./admission";
@@ -38,6 +39,7 @@ import { ZCODE_APP_VERSION } from "./zcode-headers";
 import { keyLabel, zcodeDebug, zcodeState } from "./zcode-log";
 import { rewriteRequestBodyModel } from "./zcode-model";
 import { createProviderServer, type Provider } from "./provider";
+import type { SourceAllowList } from "./source-allowlist";
 import {
   applyZcodeSigning,
   clearZcodeVerify401s,
@@ -45,6 +47,7 @@ import {
   extractZcodeVerifyReason,
   parseZcodeCredential,
   recordZcodeVerify401,
+  type ZcodeCredential,
   type ZcodeSigningOutcome,
 } from "./zcode-signing";
 
@@ -91,8 +94,8 @@ function sendError(res: http.ServerResponse, status: number, message: string): v
   res.end(JSON.stringify({ error: message }));
 }
 
-/** Credential from x-api-key, else Authorization without the Bearer prefix. */
-function readCredential(req: http.IncomingMessage): string | null {
+/** Client key from x-api-key, else Authorization without the Bearer prefix. */
+function readClientKey(req: http.IncomingMessage): string | null {
   const apiKey = req.headers["x-api-key"];
   if (typeof apiKey === "string" && apiKey.trim()) return apiKey.trim();
   const auth = req.headers.authorization;
@@ -101,6 +104,18 @@ function readCredential(req: http.IncomingMessage): string | null {
     if (token) return token;
   }
   return null;
+}
+
+/**
+ * Constant-time client-key comparison. Hashing both sides first keeps the
+ * comparison length-independent, so a wrong-length key leaks no timing.
+ */
+function isAuthorized(req: http.IncomingMessage, clientKey: string): boolean {
+  const provided = readClientKey(req);
+  if (provided === null) return false;
+  const actual = createHash("sha256").update(provided).digest();
+  const expected = createHash("sha256").update(clientKey).digest();
+  return timingSafeEqual(actual, expected);
 }
 
 /**
@@ -331,10 +346,26 @@ interface SseTiming {
 
 /** Options for {@link createZcodeProxyServer}. */
 export interface ZcodeProxyOptions {
+  /** Client key every request must present. */
+  clientKey?: string;
+  /** Server-held upstream credential: coding-plan key or project-access token. */
+  upstreamKey?: string;
+  /** Sources allowed to reach the listener; checked before authentication. */
+  allowList?: SourceAllowList;
   /** Delay before the buffered route commits SSE headers with a ping. */
   pingHoldMs?: number;
   /** Ping cadence once those headers are committed. */
   pingIntervalMs?: number;
+}
+
+/** One provider instance's fixed configuration. */
+interface ZcodeRuntime {
+  gatewayBase: string;
+  clientKey: string;
+  upstreamCredential: ZcodeCredential;
+  allowList: SourceAllowList;
+  timing: SseTiming;
+  admission: AdmissionLimiter;
 }
 
 function createSsePing(res: http.ServerResponse, timing: SseTiming): SsePing {
@@ -461,22 +492,34 @@ async function respondBuffered(
 }
 
 function handleRequest(
-  gatewayBase: string,
+  runtime: ZcodeRuntime,
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  timing: SseTiming,
-  admission: AdmissionLimiter,
 ): void {
+  const {
+    gatewayBase,
+    clientKey,
+    upstreamCredential: credential,
+    allowList,
+    timing,
+    admission,
+  } = runtime;
+
+  const source = req.socket.remoteAddress;
+  if (!allowList.allows(source)) {
+    zcodeState(`source ${source ?? "unknown"} not allowed`);
+    sendError(res, 403, "source not allowed");
+    return;
+  }
+
   if (req.method === "OPTIONS") {
     res.writeHead(204, CORS_HEADERS);
     res.end();
     return;
   }
 
-  const credentialRaw = readCredential(req);
-  const credential = credentialRaw ? parseZcodeCredential(credentialRaw) : null;
-  if (!credential) {
-    sendError(res, 401, "x-api-key must be a coding-plan key (<id>.<secret>) or a project-access token");
+  if (!isAuthorized(req, clientKey)) {
+    sendError(res, 401, "missing or invalid ZPROXY_KEY");
     return;
   }
 
@@ -744,19 +787,31 @@ export function createZcodeProvider(
   gatewayBase: string,
   options: ZcodeProxyOptions = {},
 ): Provider {
-  const timing: SseTiming = {
-    holdMs: options.pingHoldMs ?? PING_HOLD_MS,
-    intervalMs: options.pingIntervalMs ?? PING_INTERVAL_MS,
+  if (!options.clientKey) throw new Error("zcode provider requires a client key");
+  if (!options.upstreamKey) throw new Error("zcode provider requires an upstream key");
+  const upstreamCredential = parseZcodeCredential(options.upstreamKey);
+  if (upstreamCredential === null) throw new Error("zcode upstream key is malformed");
+  if (!options.allowList) throw new Error("zcode provider requires a source allow list");
+
+  const runtime: ZcodeRuntime = {
+    gatewayBase,
+    clientKey: options.clientKey,
+    upstreamCredential,
+    allowList: options.allowList,
+    timing: {
+      holdMs: options.pingHoldMs ?? PING_HOLD_MS,
+      intervalMs: options.pingIntervalMs ?? PING_INTERVAL_MS,
+    },
+    admission: createAdmissionLimiter({
+      global: 3,
+      perIp: 2,
+      exemptLoopbackPerIp: true,
+    }),
   };
-  const admission = createAdmissionLimiter({
-    global: 3,
-    perIp: 2,
-    exemptLoopbackPerIp: true,
-  });
   return {
     id: "zcode",
     handle(req, res): void {
-      handleRequest(gatewayBase, req, res, timing, admission);
+      handleRequest(runtime, req, res);
     },
   };
 }

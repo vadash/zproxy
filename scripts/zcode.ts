@@ -6,6 +6,8 @@ import { zcodeSigningMode } from "../src/zcode-signing";
 import { startZcodeBalancePolling } from "../src/zcode-balance";
 import { enforceZcodeContract, parseBindTarget, parseProxyArgs } from "../src/zcode-contract";
 import { needsNodeEnvProxyReexec } from "../src/outbound-proxy";
+import { createSourceAllowList, type SourceAllowList } from "../src/source-allowlist";
+import { parseZcodeCredential } from "../src/zcode-signing";
 
 const argv = process.argv.slice(2);
 const { bindArg, ignoreContract } = parseProxyArgs(argv);
@@ -43,6 +45,32 @@ function startup(): void {
   const gatewayBase =
     process.env.ZCODE_GATEWAY_BASE ?? "https://zcode.z.ai/api/v1/ultra/anthropic";
 
+  const clientKey = process.env.ZPROXY_KEY?.trim() ?? "";
+  if (clientKey.length < 16) {
+    console.error("ZPROXY_KEY is required and must be at least 16 characters");
+    process.exit(1);
+  }
+
+  const upstreamKey = process.env.ZCODE_API_KEY?.trim() ?? "";
+  if (!upstreamKey) {
+    console.error("ZCODE_API_KEY is required");
+    process.exit(1);
+  }
+  if (parseZcodeCredential(upstreamKey) === null) {
+    console.error(
+      "ZCODE_API_KEY must be a coding-plan key (<id>.<secret>) or a project-access token",
+    );
+    process.exit(1);
+  }
+
+  let allowList: SourceAllowList;
+  try {
+    allowList = createSourceAllowList(process.env.ZPROXY_ALLOW_CIDRS);
+  } catch (err) {
+    console.error(`ZPROXY_ALLOW_CIDRS is invalid: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
   /** Windows only: PID of the process listening on the bind port, or null. */
   function pidOnPort(): string | null {
     try {
@@ -69,15 +97,17 @@ function startup(): void {
     console.log(`port ${port}: clean`);
   }
 
-  createProviderServer(createZcodeProvider(gatewayBase)).listen(port, host, () => {
+  const provider = createZcodeProvider(gatewayBase, { clientKey, upstreamKey, allowList });
+  createProviderServer(provider).listen(port, host, () => {
     console.log(`zcode signing proxy: http://${formatHost(host)}:${port}  ->  ${gatewayBase}`);
-    console.log("No authentication: any client that can reach this address can use it.");
+    console.log("client authentication: x-api-key or Authorization: Bearer must match ZPROXY_KEY.");
+    console.log(`source allowlist: ${allowList.cidrs.join(", ")}`);
+    console.log("upstream authentication: server-held ZCODE_API_KEY; client credentials are ignored.");
     const mode = zcodeSigningMode();
     console.log(
       `signing: ${mode}${mode === "auto" ? " (per-key feature gate)" : " (ZCODE_SIGNING)"}`,
     );
     console.log("ZCODE_LOG=debug logs one line per request; ZCODE_LOG=off silences diagnostics.");
-    console.log("Pass a coding-plan key (<id>.<secret>) or a project-access token as x-api-key.");
     console.log("Resolved ZCode identity headers:");
     for (const [name, value] of Object.entries(ZCODE_SET_HEADERS)) console.log(`  ${name}: ${value}`);
     startZcodeBalancePolling();

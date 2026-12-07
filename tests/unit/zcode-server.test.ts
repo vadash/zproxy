@@ -7,6 +7,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { createZcodeProxyServer, type ZcodeProxyOptions } from "../../src/zcode-server";
+import { createSourceAllowList } from "../../src/source-allowlist";
 import { UUID_RE } from "../../src/uuid";
 import {
   HANDSHAKE_URL,
@@ -28,6 +29,16 @@ let gatewayBaseReady: Promise<void> | null = null;
 
 // Captured at module load, before any test installs a fetch mock.
 const realFetchRef = globalThis.fetch;
+
+/** Client key every test request presents unless a test overrides it. */
+const CLIENT_KEY = "test-client-key-0123456789";
+
+/**
+ * Default server-held upstream credential. Signing tests pass a unique
+ * upstreamKey so the module-level signing, gate, and bypass caches cannot
+ * leak between tests; this default covers the unsigned and admission paths.
+ */
+const DEFAULT_UPSTREAM_KEY = "default-upstream.sEcret";
 
 interface UpstreamCall {
   url: string;
@@ -94,7 +105,7 @@ interface OpenPost {
 
 function openPost(
   baseUrl: string,
-  credential: string,
+  credential: string = CLIENT_KEY,
   options: {
     path?: string;
     localPort?: number;
@@ -346,7 +357,12 @@ async function startServer(
 ): Promise<string> {
   // The proxy needs the fake gateway's address, so wait for its listener.
   await gatewayBaseReady;
-  const server = createZcodeProxyServer(GATEWAY_BASE, options);
+  const server = createZcodeProxyServer(GATEWAY_BASE, {
+    clientKey: CLIENT_KEY,
+    upstreamKey: DEFAULT_UPSTREAM_KEY,
+    allowList: createSourceAllowList(),
+    ...options,
+  });
   if (hooks.sourceAddresses) {
     server.prependListener("connection", (socket) => {
       const sourceAddress = hooks.sourceAddresses?.get(socket.remotePort);
@@ -386,7 +402,7 @@ afterEach(async () => {
 describe("zcode proxy server", () => {
   it("signs and forwards the request, streaming the response back", async () => {
     const apiKeyId = `srv${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -402,11 +418,11 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
       headers: {
-        "x-api-key": credential,
+        "x-api-key": CLIENT_KEY,
         "content-type": "application/json",
         "user-agent": "harness-junk/1.0",
       },
@@ -424,9 +440,9 @@ describe("zcode proxy server", () => {
     expect(call.url).toBe(`${GATEWAY_BASE}/v1/messages`);
     expect(call.method).toBe("POST");
     expect(call.headers.get("x-app-id")).toBe("zcode");
-    expect(call.headers.get("x-api-key")).toBe(credential);
+    expect(call.headers.get("x-api-key")).toBe(upstreamKey);
     // Identity shaping derives Bearer auth from the credential it was given.
-    expect(call.headers.get("authorization")).toBe(`Bearer ${credential}`);
+    expect(call.headers.get("authorization")).toBe(`Bearer ${upstreamKey}`);
     // Harness identity headers are replaced, not forwarded.
     expect(call.headers.get("user-agent")).toMatch(/^ZCode\//);
     expect(call.headers.get("user-agent")).not.toBe("harness-junk/1.0");
@@ -452,10 +468,10 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey: token });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": token, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: '{"model":"glm-4.7","messages":[{"role":"user","content":"hi"}]}',
     });
 
@@ -473,7 +489,7 @@ describe("zcode proxy server", () => {
     expect(gatewayCalls[0].headers.get("x-client-sig")).toBeTruthy();
   });
 
-  it("returns 401 with a helpful message for a missing or invalid key", async () => {
+  it("rejects a missing or wrong client key with 401", async () => {
     const baseUrl = await startServer();
     const upstreamUrls: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -489,25 +505,54 @@ describe("zcode proxy server", () => {
       body: "{}",
     });
     expect(missing.status).toBe(401);
-    expect(await missing.json()).toEqual({
-      error:
-        "x-api-key must be a coding-plan key (<id>.<secret>) or a project-access token",
-    });
+    expect(await missing.json()).toEqual({ error: "missing or invalid ZPROXY_KEY" });
 
-    const malformed = await fetch(`${baseUrl}/v1/messages`, {
+    const wrong = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": "no-dot", "content-type": "application/json" },
+      headers: { "x-api-key": "wrong-client-key", "content-type": "application/json" },
       body: "{}",
     });
-    expect(malformed.status).toBe(401);
-    expect((await malformed.json()).error).toContain("x-api-key must be");
-    // No upstream traffic for rejected credentials (only loopback calls happened).
+    expect(wrong.status).toBe(401);
+    expect(await wrong.json()).toEqual({ error: "missing or invalid ZPROXY_KEY" });
     expect(upstreamUrls).toEqual([]);
+  });
+
+  it("throws at startup for a malformed upstream key", () => {
+    expect(() =>
+      createZcodeProxyServer("http://127.0.0.1:1", {
+        clientKey: CLIENT_KEY,
+        upstreamKey: "no-dot",
+        allowList: createSourceAllowList(),
+      }),
+    ).toThrow(/malformed/);
+  });
+
+  it("rejects a disallowed source with a valid client key before authentication", async () => {
+    const { gatewayCalls } = mockFetch(null, () => Response.json({ ok: true }));
+    const baseUrl = await startServer(undefined, {
+      sourceAddresses: new Map([
+        [43001, "203.0.113.10"],
+        [43002, "203.0.113.10"],
+      ]),
+    });
+    const validKey = await readResponse(
+      await openPost(baseUrl, CLIENT_KEY, { localPort: 43001 }).response,
+    );
+    expect(validKey.status).toBe(403);
+    expect(JSON.parse(validKey.text)).toEqual({ error: "source not allowed" });
+
+    // A wrong key still gets 403, so the source check runs before auth.
+    const wrongKey = await readResponse(
+      await openPost(baseUrl, "wrong-client-key", { localPort: 43002 }).response,
+    );
+    expect(wrongKey.status).toBe(403);
+    expect(JSON.parse(wrongKey.text)).toEqual({ error: "source not allowed" });
+    expect(gatewayCalls).toEqual([]);
   });
 
   it("retries once with a fresh signing key after a gateway 401", async () => {
     const apiKeyId = `retry${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -528,10 +573,10 @@ describe("zcode proxy server", () => {
       model: "glm-4.7",
       messages: [{ role: "user", content: "hi" }],
     });
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: payload,
     });
 
@@ -547,7 +592,7 @@ describe("zcode proxy server", () => {
 
   it("replays a chunked request body on a retry", async () => {
     const apiKeyId = `chunked${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await makeKeyPair();
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
 
@@ -561,7 +606,7 @@ describe("zcode proxy server", () => {
       });
     });
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     // A streamed body arrives without content-length and must still be
     // buffered for the retry: the gateway answers a rejected request before
     // the body has finished arriving and drops the socket, so forwarding a
@@ -570,7 +615,7 @@ describe("zcode proxy server", () => {
     const payload = '{"model":"glm-4.7"}';
     const answer = await chunkedPost(
       `${baseUrl}/v1/messages`,
-      { "x-api-key": credential, "content-type": "application/json" },
+      { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       payload,
     );
 
@@ -582,7 +627,7 @@ describe("zcode proxy server", () => {
 
   it("forwards a body over the replay cap once, without the gateway's 401", async () => {
     const apiKeyId = `big${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await makeKeyPair();
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
 
@@ -590,7 +635,7 @@ describe("zcode proxy server", () => {
       Response.json({ error: { message: "VERIFY_APIKEY_EXPIRED" } }, { status: 401 }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     // Over the buffering cap: forwarded as the buffered prefix plus the live
     // remainder, so the gateway still gets every byte, but a retry would
     // re-send only the prefix. Known boundary: undici fails such a request at
@@ -601,7 +646,7 @@ describe("zcode proxy server", () => {
     const payload = JSON.stringify({ model: "glm-4.7", pad: "x".repeat(8 * 1024 * 1024) });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: payload,
     });
 
@@ -613,7 +658,7 @@ describe("zcode proxy server", () => {
 
   it("sends the request unsigned when the signing feature gate is disabled", async () => {
     const apiKeyId = `gateoff${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const { gatewayCalls, handshakeCalls } = mockFetch(
       null,
       () => new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } }),
@@ -621,10 +666,10 @@ describe("zcode proxy server", () => {
       () => Response.json({ code: 0, data: { codingPlanSignature: { enable: false } } }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
 
@@ -640,7 +685,7 @@ describe("zcode proxy server", () => {
 
   it("fails open unsigned on a gate error and re-consults the gate on the next request", async () => {
     const apiKeyId = `gateerr${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -656,10 +701,10 @@ describe("zcode proxy server", () => {
       },
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const first = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
     expect(first.status).toBe(200);
@@ -669,7 +714,7 @@ describe("zcode proxy server", () => {
     // gate, which now reports signing enabled.
     const second = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
     expect(second.status).toBe(200);
@@ -679,7 +724,7 @@ describe("zcode proxy server", () => {
 
   it("caches an enabled gate decision so repeat requests skip the gate fetch", async () => {
     const apiKeyId = `gatecache${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -690,11 +735,11 @@ describe("zcode proxy server", () => {
       () => new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     for (let i = 0; i < 2; i += 1) {
       const clientRes = await fetch(`${baseUrl}/v1/messages`, {
         method: "POST",
-        headers: { "x-api-key": credential, "content-type": "application/json" },
+        headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
         body: "{}",
       });
       expect(clientRes.status).toBe(200);
@@ -708,17 +753,17 @@ describe("zcode proxy server", () => {
 
   it("degrades to an unsigned request when the handshake fails", async () => {
     const apiKeyId = `hshakefail${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     // The gate enables signing, but the handshake yields no key material.
     const { gatewayCalls } = mockFetch(
       null,
       () => new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
 
@@ -732,7 +777,7 @@ describe("zcode proxy server", () => {
 
   it("retries once with a re-handshaked key on a VERIFY_SIGNATURE_INVALID 401", async () => {
     const apiKeyId = `verifyretry${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -745,10 +790,10 @@ describe("zcode proxy server", () => {
       return new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
     });
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
 
@@ -762,7 +807,7 @@ describe("zcode proxy server", () => {
 
   it("trips a permanent unsigned bypass after a second consecutive VERIFY_* 401", async () => {
     const apiKeyId = `bypass${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -775,11 +820,11 @@ describe("zcode proxy server", () => {
       return new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
     });
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const send = () =>
       fetch(`${baseUrl}/v1/messages`, {
         method: "POST",
-        headers: { "x-api-key": credential, "content-type": "application/json" },
+        headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
         body: "{}",
       });
 
@@ -804,7 +849,7 @@ describe("zcode proxy server", () => {
 
   it("surfaces a non-VERIFY 401 after the legacy retry instead of masking it", async () => {
     const apiKeyId = `plain401${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -814,10 +859,10 @@ describe("zcode proxy server", () => {
       Response.json({ msg: "INVALID_API_KEY" }, { status: 401 }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
 
@@ -832,7 +877,7 @@ describe("zcode proxy server", () => {
 
   it("does not crash when the upstream stream errors mid-response", async () => {
     const apiKeyId = `abort${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -872,10 +917,10 @@ describe("zcode proxy server", () => {
       });
     });
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
     expect(clientRes.status).toBe(200);
@@ -887,7 +932,7 @@ describe("zcode proxy server", () => {
     // Server still serves new requests after the aborted stream.
     const retry = await fetch(`${baseUrl}/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: "{}",
     });
     expect(retry.status).toBe(200);
@@ -896,7 +941,7 @@ describe("zcode proxy server", () => {
 
   it("reuses one upstream session per inbound x-claude-code-session-id", async () => {
     const apiKeyId = `sess${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -909,13 +954,13 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const sessionId = crypto.randomUUID();
     for (let i = 0; i < 2; i += 1) {
       const res = await fetch(`${baseUrl}/v1/messages`, {
         method: "POST",
         headers: {
-          "x-api-key": credential,
+          "x-api-key": CLIENT_KEY,
           "content-type": "application/json",
           "x-claude-code-session-id": sessionId,
         },
@@ -935,7 +980,7 @@ describe("zcode proxy server", () => {
 
   it("derives a stable session UUID from a non-UUID session value", async () => {
     const apiKeyId = `deriv${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -948,12 +993,12 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     for (let i = 0; i < 2; i += 1) {
       const res = await fetch(`${baseUrl}/v1/messages`, {
         method: "POST",
         headers: {
-          "x-api-key": credential,
+          "x-api-key": CLIENT_KEY,
           "content-type": "application/json",
           "x-claude-code-session-id": "my-session-1",
         },
@@ -972,62 +1017,51 @@ describe("zcode proxy server", () => {
     expect(leakedSessionHeaders(gatewayCalls[1].headers)).toEqual([]);
   });
 
-  it("derives one deterministic session per client identity without session headers", async () => {
-    const secret = "sEcret";
-    const makeCredential = async (prefix: string) => {
-      const apiKeyId = `${prefix}${randomHex(6)}`;
-      const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
-        "sign",
-        "verify",
-      ]);
-      return {
-        credential: `${apiKeyId}.${secret}`,
-        privateCipher: await makePrivateCipher(apiKeyId, secret, keyPair),
-      };
-    };
-    const keyA = await makeCredential("sticka");
-    const keyB = await makeCredential("stickb");
-    const { gatewayCalls } = mockFetch(
-      "",
-      () =>
-        new Response('{"ok":true}', {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      new Map(
-        [keyA, keyB].map((k): [string, string] => [k.credential, k.privateCipher]),
-      ),
+  it("derives one deterministic session per client source without session headers", async () => {
+    const apiKeyId = `stick${randomHex(6)}`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
+    const keyPair = await makeKeyPair();
+    const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
+    const { gatewayCalls } = mockFetch(privateCipher, () =>
+      new Response('{"ok":true}', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
     );
 
     const prevTtl = process.env.ZCODE_SESSION_TTL_MS;
     try {
-      const baseUrl = await startServer();
-      const send = async (credential: string) => {
-        const res = await fetch(`${baseUrl}/v1/messages`, {
-          method: "POST",
-          headers: { "x-api-key": credential, "content-type": "application/json" },
-          body: "{}",
-        });
-        expect(res.status).toBe(200);
-        await res.text();
+      const baseUrl = await startServer({ upstreamKey }, {
+        sourceAddresses: new Map([
+          [43101, "127.0.0.2"],
+          [43103, "127.0.0.2"],
+          [43104, "127.0.0.2"],
+          [43102, "127.0.0.3"],
+        ]),
+      });
+      const send = async (localPort: number) => {
+        const answer = await readResponse(
+          await openPost(baseUrl, CLIENT_KEY, { localPort }).response,
+        );
+        expect(answer.status).toBe(200);
       };
 
-      await send(keyA.credential);
-      await send(keyA.credential);
-      await send(keyB.credential);
+      await send(43101);
+      await send(43103);
+      await send(43102);
 
       expect(gatewayCalls).toHaveLength(3);
       const sessionA = gatewayCalls[0].headers.get("x-session-id")!;
       expect(sessionA).toMatch(UUID_RE);
-      // No session header: the same source address + key keeps one session…
+      // No session header: the same source address + upstream key keeps one session…
       expect(gatewayCalls[1].headers.get("x-session-id")).toBe(sessionA);
-      // …while a different key gets a different session.
+      // …while a different source address gets a different session.
       expect(gatewayCalls[2].headers.get("x-session-id")).not.toBe(sessionA);
 
       // The identity is deterministic, not TTL-based: even a zero TTL must
       // not rotate a long-idle chat's upstream session away from its cache.
       process.env.ZCODE_SESSION_TTL_MS = "0";
-      await send(keyA.credential);
+      await send(43104);
       expect(gatewayCalls[3].headers.get("x-session-id")).toBe(sessionA);
     } finally {
       if (prevTtl === undefined) delete process.env.ZCODE_SESSION_TTL_MS;
@@ -1037,7 +1071,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route rewrites stream off and replays the whole reply as SSE", async () => {
     const apiKeyId = `buf${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1059,10 +1093,10 @@ describe("zcode proxy server", () => {
     };
     const { gatewayCalls } = mockFetch(privateCipher, () => Response.json(reply));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
     });
 
@@ -1137,7 +1171,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route fails a turn whose reply billed no image tokens", async () => {
     const apiKeyId = `bufdrop${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1157,10 +1191,10 @@ describe("zcode proxy server", () => {
     };
     mockFetch(privateCipher, () => Response.json(reply));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({
         model: "glm-4.7",
         stream: true,
@@ -1187,7 +1221,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route reports an imageless reply in-stream once committed", async () => {
     const apiKeyId = `bufdropss${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1215,10 +1249,10 @@ describe("zcode proxy server", () => {
       new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
     );
 
-    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20 });
+    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20, upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({
         model: "glm-4.7",
         stream: true,
@@ -1249,7 +1283,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route keeps an upstream error a plain HTTP status", async () => {
     const apiKeyId = `buf429${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1261,10 +1295,10 @@ describe("zcode proxy server", () => {
     };
     mockFetch(privateCipher, () => Response.json(errorBody, { status: 429 }));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
     });
 
@@ -1277,7 +1311,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route only rewrites the messages call and strips the slug elsewhere", async () => {
     const apiKeyId = `bufpath${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1285,10 +1319,10 @@ describe("zcode proxy server", () => {
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
     const { gatewayCalls } = mockFetch(privateCipher, () => Response.json({ ok: true }));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages/count_tokens`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: '{"model":"glm-4.7","stream":true}',
     });
 
@@ -1301,7 +1335,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route keeps the beta query string it was called with", async () => {
     const apiKeyId = `bufbeta${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1320,10 +1354,10 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages?beta=true`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
     });
 
@@ -1337,7 +1371,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route returns JSON when the caller did not ask for SSE", async () => {
     const apiKeyId = `bufjson${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1355,10 +1389,10 @@ describe("zcode proxy server", () => {
     };
     const { gatewayCalls } = mockFetch(privateCipher, () => Response.json(reply));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-4.7", stream: false, messages: [] }),
     });
 
@@ -1370,7 +1404,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route pings while the gateway generates and replays the reply once", async () => {
     const apiKeyId = `bufslow${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1400,10 +1434,10 @@ describe("zcode proxy server", () => {
       new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
     );
 
-    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20 });
+    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20, upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
     });
     // Headers can only be here because the ping committed them: the reply
@@ -1422,7 +1456,7 @@ describe("zcode proxy server", () => {
 
   it("buffered route reports a late gateway failure in-stream once committed", async () => {
     const apiKeyId = `buflate${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
       "sign",
       "verify",
@@ -1443,10 +1477,10 @@ describe("zcode proxy server", () => {
       new Response(body, { status: 502, headers: { "content-type": "application/json" } }),
     );
 
-    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20 });
+    const baseUrl = await startServer({ pingHoldMs: 30, pingIntervalMs: 20, upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
     });
     expect(clientRes.status).toBe(200);
@@ -1464,7 +1498,7 @@ describe("zcode proxy server", () => {
 
   it("rewrites Claude model names to GLM targets on the bare route", async () => {
     const apiKeyId = `model${randomHex(6)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await makeKeyPair();
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
     const sseBody = 'event: message_start\ndata: {"type":"message_start"}\n\n';
@@ -1475,11 +1509,11 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const post = (body: string) =>
       fetch(`${baseUrl}/v1/messages`, {
         method: "POST",
-        headers: { "x-api-key": credential, "content-type": "application/json" },
+        headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
         body,
       });
 
@@ -1499,7 +1533,7 @@ describe("zcode proxy server", () => {
 
   it("rewrites a Claude model on the buffered route too", async () => {
     const apiKeyId = `bufmodel${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await makeKeyPair();
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
     const reply = {
@@ -1514,10 +1548,10 @@ describe("zcode proxy server", () => {
     };
     const { gatewayCalls } = mockFetch(privateCipher, () => Response.json(reply));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const clientRes = await fetch(`${baseUrl}/buffered/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [] }),
     });
 
@@ -1538,7 +1572,7 @@ describe("zcode proxy server", () => {
     // returned 200. The ZCode client sends no beta header here, so the
     // stealth proxy drops it rather than forwarding or inventing one.
     const apiKeyId = `beta${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await makeKeyPair();
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
     const sseBody = 'event: message_start\ndata: {"type":"message_start"}\n\n';
@@ -1549,12 +1583,12 @@ describe("zcode proxy server", () => {
       }),
     );
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     const post = (headers: Record<string, string>) =>
       fetch(`${baseUrl}/v1/messages`, {
         method: "POST",
         headers: {
-          "x-api-key": credential,
+          "x-api-key": CLIENT_KEY,
           "content-type": "application/json",
           ...headers,
         },
@@ -1574,7 +1608,7 @@ describe("zcode proxy server", () => {
 
   it("accepts SillyTavern's `/messages` path on both routes", async () => {
     const apiKeyId = `stpath${randomHex(4)}`;
-    const credential = `${apiKeyId}.sEcret`;
+    const upstreamKey = `${apiKeyId}.sEcret`;
     const keyPair = await makeKeyPair();
     const privateCipher = await makePrivateCipher(apiKeyId, "sEcret", keyPair);
     const reply = {
@@ -1589,12 +1623,12 @@ describe("zcode proxy server", () => {
     };
     const { gatewayCalls } = mockFetch(privateCipher, () => Response.json(reply));
 
-    const baseUrl = await startServer();
+    const baseUrl = await startServer({ upstreamKey });
     // SillyTavern appends `/messages` to the configured proxy URL, so a base
     // without `/v1` arrives as `/buffered/messages`.
     const buffered = await fetch(`${baseUrl}/buffered/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [] }),
     });
     expect(buffered.status).toBe(200);
@@ -1602,7 +1636,7 @@ describe("zcode proxy server", () => {
 
     const bare = await fetch(`${baseUrl}/messages`, {
       method: "POST",
-      headers: { "x-api-key": credential, "content-type": "application/json" },
+      headers: { "x-api-key": CLIENT_KEY, "content-type": "application/json" },
       body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [] }),
     });
     expect(bare.status).toBe(200);
@@ -1622,7 +1656,7 @@ describe("zcode proxy server", () => {
 
 describe("zcode proxy request admission", () => {
   it("enforces the worked global and per-IP limits through complete response streaming", async () => {
-    const credential = `limit${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 5 }, () => deferredReply());
     const { gatewayCalls } = mockFetch(
       null,
@@ -1630,12 +1664,12 @@ describe("zcode proxy request admission", () => {
       undefined,
       disabledGate,
     );
-    const sourceA = "203.0.113.10";
+    const sourceA = "10.0.0.10";
     const baseUrl = await startServer(undefined, {
       sourceAddresses: new Map([
         [41001, sourceA],
         [41002, sourceA],
-        [41003, "198.51.100.20"],
+        [41003, "10.0.1.20"],
         [41004, sourceA],
         [41005, "::1"],
         [41006, sourceA],
@@ -1693,7 +1727,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("limits both normalized messages paths and the buffered route", async () => {
-    const credential = `limitpath${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 7 }, () => deferredReply());
     const { gatewayCalls } = mockFetch(
       null,
@@ -1732,7 +1766,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("does not limit OPTIONS, invalid credentials, other methods, or other paths", async () => {
-    const credential = `limitexclude${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 3 }, () => deferredReply());
     const { gatewayCalls } = mockFetch(
       null,
@@ -1784,7 +1818,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("acquires a slot before reading the request body", async () => {
-    const credential = `limitbody${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 4 }, () => deferredReply());
     const { gatewayCalls } = mockFetch(
       null,
@@ -1827,7 +1861,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("holds a buffered slot until the whole upstream reply is buffered", async () => {
-    const credential = `limitbuffer${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 4 }, () => deferredReply());
     mockFetch(
       null,
@@ -1868,7 +1902,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("releases a slot after an upstream stream error", async () => {
-    const credential = `limiterror${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 4 }, () => deferredReply());
     mockFetch(
       null,
@@ -1907,7 +1941,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("releases a slot after a client disconnects", async () => {
-    const credential = `limitdisconnect${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const replies = Array.from({ length: 4 }, () => deferredReply());
     mockFetch(
       null,
@@ -1955,7 +1989,7 @@ describe("zcode proxy request admission", () => {
   });
 
   it("keeps a signing retry inside one acquired slot", async () => {
-    const credential = `limitretry${randomHex(6)}.sEcret`;
+    const credential = CLIENT_KEY;
     const retryReply = deferredReply();
     const otherReplies = Array.from({ length: 3 }, () => deferredReply());
     mockFetch(
@@ -2007,7 +2041,7 @@ describe("zcode proxy request admission", () => {
   ])(
     "exempts loopback source $sourceAddress from the per-IP limit only",
     async ({ sourceAddress, basePort }) => {
-      const credential = `limitloop${randomHex(6)}.sEcret`;
+      const credential = CLIENT_KEY;
       const replies = Array.from({ length: 4 }, () => deferredReply());
       const { gatewayCalls } = mockFetch(
         null,
